@@ -3,6 +3,7 @@ import json
 from typing import Any
 import os
 from urllib.request import Request
+import logging
 
 from fastapi import FastAPI
 from openai.resources.chat.completions import messages
