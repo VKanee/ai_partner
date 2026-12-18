@@ -3,8 +3,14 @@ name = "ai-partner"
 version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
+    "aiomysql>=0.3.2",
+    "cryptography>=51.0.1",
+    "datetime>=6.0",
     "fastapi>=0.167.0",
     "openai>=3.68.0",
+    "pymysql>=1.2.4",
+    "sqlacodegen>=5.0.0",
+    "sqlalchemy[asyncio]>=2.1.10",
     "uvicorn>=0.56.0",
 ]
 

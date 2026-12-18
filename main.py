@@ -5,11 +5,17 @@ import os
 from urllib.request import Request
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends
+from fastapi.encoders import jsonable_encoder
 from openai.resources.chat.completions import messages
 from pydantic import BaseModel
 from openai import OpenAI
+from sqlalchemy import select, delete
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from starlette.responses import JSONResponse
+
+from db import AiPreset, get_db_session, AiSession, AiMessage
 
 # 使用日志框架
 #1. 导入模块logging
@@ -86,19 +92,18 @@ app = FastAPI(title="AI智能伴侣", description="一款基于人工智能的�
 
 #===============================接口功能==========================
 @app.get("/api/presets")
-def get_presets():
+async def get_presets(session:AsyncSession = Depends(get_db_session)):
     logging.info("加载预设信息.............")
-    logging.debug("debug:加载预设列表。。。。。。")
-    # a = 10/0
-    l1 = [0,1,2]
-    a = l1[3]
-    #1. 读取文件内容
-    with open("data/companion_presets.json","r",encoding="utf-8")as f:
-        presets_list = json.load(f)
-    # 2. 排序, 列表里是一个个字典，按字典中某个字段来排序，字典名[key]
-       # item 就是列表里的字典
-    presets_list.sort(key=lambda item :item["sort_order"])
-    # 3.返回给前端
+
+    # 从数据库中读取
+    # 查询ai_preset
+    # session.execute(select(AiPreset)).scalars().all() =>list[实参对象]
+    # 查询
+    result = await session.execute(select(AiPreset))
+    logging.info(f"查询预设列表：{result}")
+    # 转成json数据格式
+    presets_list = jsonable_encoder(result.scalars().all())
+
     return ApiResponse(code=200,message="查询成功",data=presets_list)
 """
 ApiResponse{
@@ -119,69 +124,58 @@ ApiResponse{
 
 # 创建会话
 @app.post("/api/sessions",summary="创建新会话",response_model=ApiResponse)
-def create_session(request:CreateSessionRequest):
+def create_session(request:CreateSessionRequest,session:AsyncSession=Depends(get_db_session)):
     logging.info(f"创建会话:{request}")
     #1. 组成要存储的数据字典
     # 生成会话名称
     session_name = generate_session_name()
-    session_data={
-        "nick_name" : request.nick_name,
-        "nature":request.nature,
-        "messages":[],
-        "session_name":session_name
-    }
-
-    #2.写入文件 2026-05-29_15-30-00.json
-    with open(get_session_filename(session_name), "w", encoding="utf-8") as f:
-        json.dump(session_data, f, ensure_ascii=False, indent=2)
+    # 添加数据到ai_session表
+    session.add(
+        AiSession(
+            session_name=session_name,nick_name=request.nick_name,nature=request.nature,
+            create_time=datetime.now(),update_time=datetime.now()
+        )
+    )
     # 3. 响应结果给前端
     return ApiResponse(message="创建会话成功", data=session_name)
 
 # 获取会话列表
 @app.get("/api/sessions",summary="获取会话列表",response_model=ApiResponse)
-def list_sessions():
+async def list_sessions(session:AsyncSession = Depends(get_db_session)):
     logging.info("获取会话列表")
-    #1.获取指定目录(sessions) 下的所有文件名
-    filenames = os.listdir(SESSION_DIR)
-    # 每个filename 2026-12-12_16-04-11.json
-    #2. 条件列表推导式 filename[0:-5] 把字符串从0位置开始截取到第5位 去掉.json
-    #  2026-12-12_16-04-11.json => 2026-12-12_16-04-11
-    filenames = [filename[0:-5] for filename in filenames if filename.endswith(".json")]
-    """展开成普通代码方便我自己看，就是(filenames2等于上面这个filenames)
-    filename2 = []
-    for filename in filenames:
-        if filename.endswith(".json"):
-            session_name = filename[:-5]
-            filename2.append(session_name)
-    """
-    #3. 降序排序
-    filenames.sort(reverse=True)
+    result = await session.execute(
+        select(AiSession.session_name).order_by(AiSession.session_name.desc())
+    )
+
+    filenames = result.scalars().all()
+    # 从数据库查询ai_session.session_name
+
     # 4. 返回数据
     return ApiResponse(message="获取会话列表成功",data=filenames)
 
 
 # 用户聊天
 @app.post("/api/chat", summary="聊天", response_model=ApiResponse)
-def chat(request: ChatRequest):
-    logging.info(f"与AI交互: {request.session_name}:{request.message}")
-    #1.获取会话文件中的聊天记录
-    with open(get_session_filename(request.session_name),"r",encoding="utf-8") as f:
-        session_data = json.load(f)
-    # 聊天记录
-    """ session_data
-    {
-      "nick_name": "小甜甜",
-      "nature": "活泼开朗的东北姑娘，说话直爽，爱唠嗑，带点大碴子味儿，特别热情暖心",
-      "session_name": "2026-12-12_17-12-29",
-      "messages": [
-        {"role": "user", "content":"你好，我叫小叶"},
-        {"role": "assistant", "content":"你好呀，很高兴认识你"},
-        {"role": "user", "content":"我是谁"},
-        {"role": "assistant", "content":"你是小叶呀，你刚刚告诉我的"}
-      ]
-    }
-    """
-    message_list = session_data["messages"]
+async def chat(request: ChatRequest, session:AsyncSession=Depends(get_db_session)):
+    logging.info(f"与AI交互: {request.session_name}:{request.message}:{request.nick_name}:{request.nature}")
+    # 用户提问的时间
+    start_time = datetime.now()
+    # 通过会话名称查询会话信息，才能得到会话session_id
+    # 1. 通过会话名称查询会话信息
+    result = await session.execute(
+        # 通过会话名称查询会话信息
+        select(AiSession).where(AiSession.session_name == request.session_name)
+    )
+    #  # 会话实例数据  result.all() => [(实例对象,)(实例对象,)] result.scalars().all() => [实例对象,实例对象...]
+    session_data = result.scalars().one()
+
+    # 从数据库表中读取聊天记录ai_message,查询条件 session_id=?
+    # 2.查询聊天记录ai_message,条件是session_id=会话的id，按创建时间升序
+    result = await session.execute(
+        select(AiMessage.role, AiMessage.content).where(AiMessage.session_id == session_data.id)
+    )
+    # mappings [{"role":xxx,"content":"xxx"},{}]
+    message_list = result.mappings().all()
     # 系统提示词
     system_prompt = SYSTEM_PROMPT_TEMPLATE%(request.nick_name,request.nature)
     # 拼接消息：系统提示词，历史聊天记录，用户问题
@@ -198,46 +192,72 @@ def chat(request: ChatRequest):
         stream=False,
         extra_body={"thinking": {"type": "disabled"}}
     )
+    # 大模型回答的时间
+    response_time = datetime.now()
     #4. 大模型回答的内容,字符串
     llm_response = response.choices[0].message.content
     # print(f"<---- AI大模型响应的数据: {llm_response}")
     logging.info(f"<---- AI大模型响应的数据: {llm_response}")
-    #5.拼接大模型回答的内容到聊天记录里
-    # 问？用户的问题，大模型的回答一起添加到下面？***问？
-    message_list.append({"role": "assistant", "content":llm_response})
 
-    #6. 删除message_list的系统提示词
-    message_list.pop(0)
-    #7. 把最新的聊天记录保存到会话文件里，更新聊天记录
-    #通过key来修改值 字典名[key]=新值
-    session_data["messages"] = message_list
-    with open(get_session_filename(request.session_name),"w",encoding="utf-8") as f:
-        json.dump(session_data,f,ensure_ascii=False,indent=2)
+
+   # 添加聊天记录 ai_message
+    session.add_all([
+        #用户的问题
+        AiMessage(session_id=session_data.id,role="user",content=request.message,create_time=start_time),
+        # 大模型回答的内容
+        AiMessage(session_id=session_data.id,role="assistant",content=llm_response,create_time=response_time)
+    ])
     #8.返回给前端
     return ApiResponse(message="请求成功",data=llm_response)
 
 # 加载指定的会话内容
 @app.get("/api/sessions/{session_name}",summary="加载指定的会话内容",response_model=ApiResponse)
-def show_session(session_name: str):
+# /api/sessions/2026-05-25_10-47-15 => session_name=?2026-05-25_10-47-15
+async def show_session(session_name: str,session:AsyncSession=Depends(get_db_session)):
     # print(f"获取会话信息: {session_name}")
     logging.info(f"获取会话信息: {session_name}")
-    if not os.path.exists(get_session_filename(session_name)):
-        return ApiResponse(message="没有读取到会话数据",code=999)
-    #1.读取指定的会话文件.
-    with open(get_session_filename(session_name),"r",encoding="utf-8") as f:
-        session_data = json.load(f)
+   # 1.通过会话名从查询会话信息
+    result = await session.execute(
+        select(AiSession).where(AiSession.session_name == session_name)
+    )
+    # result.all() => [(实例对象,)(实例对象,)] result.scalars().all() => [实例对象,实例对象...]
+    session_data = result.scalars().one()
+    # 2.查询聊天记录ai_message,条件是session_id=会话的id,按创建时间降序
+    result = await session.execute(
+        select(AiMessage.role,AiMessage.content).where(AiMessage.session_id == session_data.id)
+    )
+    # mappings [{"role":xxx,"content":"xxx"},{}]
+    message_list = result.mappings().all()
+    # 3.组装内容
+    response_data = {
+        "nick_name":session_data.nick_name,
+        "nature":session_data.nature,
+        "session":session_name,
+        "message":message_list
+    }
     #2. 把内容进行返回
-    return ApiResponse(message="获取会话信息成功",data=session_data)
+    return ApiResponse(message="获取会话信息成功",data=jsonable_encoder(response_data))
 
 # 删除指定的会话
 @app.delete("/api/sessions/{session_name}",summary="删除指定的会话内容",response_model=ApiResponse)
-def delete_session(session_name: str):
+# /api/sessions/2026-05-25_10-47-15 => session_name=?2026-05-25_10-47-15
+async def delete_session(session_name: str,session:AsyncSession=Depends(get_db_session)):
     # print(f"删除会话: {session_name}")
-    logging.info(f"删除会话: {session_name}")
-    if not os.path.exists(get_session_filename(session_name)):
-        return ApiResponse(message="没有读取到会话数据",code=999)
-    #删除会话文件.
-    os.remove(get_session_filename(session_name))
+    # 1.通过会话名从查询会话信息
+    result = await session.execute(
+        # select * from ai_session where session_name=?
+        select(AiSession).where(AiSession.session_name == session_name)
+    )
+    # result.all() => [(实例对象,)(实例对象,)] result.scalars().all() => [实例对象,实例对象...]
+    session_data = result.scalars().one()
+    # 删除会话记录，前端传 session_name 可以根据名称删除
+    await session.execute(
+        delete(AiSession).where(AiSession.id == session_data.id)
+    )
+    # 删除聊天记录，通过session_id来删除
+    await session.execute(
+        delete(AiMessage).where(AiMessage.session_id == session_data.id)
+    )
     return ApiResponse(message="删除会话成功")
 
 # 统一异常处理
